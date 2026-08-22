@@ -1,0 +1,822 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <SoftwareSerial.h>
+
+// =====================================================
+// PIN DEFINITIONS
+// =====================================================
+
+#define VIBRATION_PIN 2
+#define RESET_BUTTON  3
+
+// LEFT ultrasonic
+#define LEFT_TRIG 4
+#define LEFT_ECHO 5
+
+// RIGHT ultrasonic
+#define RIGHT_TRIG 6
+#define RIGHT_ECHO 7
+
+// Phone trigger
+#define PHONE_TRIGGER 8
+
+// =====================================================
+// UNO -> ESP32
+// =====================================================
+//
+// UNO D11 -> voltage divider -> ESP32 GPIO13
+//
+// D10 is not used.
+//
+// IMPORTANT: UNO GND and ESP32 GND must be tied
+// together (common ground) for the serial link and
+// voltage divider to work correctly.
+// =====================================================
+
+#define ESP_RX 10
+#define ESP_TX 11
+
+SoftwareSerial espSerial(ESP_RX, ESP_TX);
+
+// =====================================================
+// LCD
+// =====================================================
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// If your LCD uses 0x3F, change the above to:
+//
+// LiquidCrystal_I2C lcd(0x3F, 16, 2);
+
+// =====================================================
+// SETTINGS
+// =====================================================
+
+// Accident cancellation period
+const unsigned long COUNTDOWN_TIME = 10000UL;
+
+// Ultrasonic measurement interval
+const unsigned long ULTRASONIC_INTERVAL = 1500UL;
+
+// Object considered detected below this distance
+const int OBJECT_DISTANCE_CM = 100;
+
+// Vibration confirmation
+const byte VIBRATION_CONFIRM_COUNT = 3;
+
+// Time between vibration samples
+const unsigned long VIBRATION_SAMPLE_INTERVAL = 20UL;
+
+// Phone trigger time
+const unsigned long PHONE_TRIGGER_TIME = 1000UL;
+
+// =====================================================
+// VARIABLES
+// =====================================================
+
+bool countdownActive = false;
+bool accidentTriggered = false;
+
+// Countdown
+unsigned long countdownStart = 0;
+int lastDisplayedSecond = -1;
+
+// Ultrasonic
+unsigned long lastUltrasonicMeasurement = 0;
+
+long leftDistance = 999;
+long rightDistance = 999;
+
+bool leftObject = false;
+bool rightObject = false;
+
+// Vibration
+byte vibrationCount = 0;
+unsigned long lastVibrationSample = 0;
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+
+  // ---------------------------------------------------
+  // SERIAL MONITOR
+  // ---------------------------------------------------
+
+  Serial.begin(9600);
+
+  // ---------------------------------------------------
+  // ESP32 SERIAL
+  // ---------------------------------------------------
+
+  espSerial.begin(9600);
+
+  // ---------------------------------------------------
+  // VIBRATION
+  // ---------------------------------------------------
+
+  pinMode(
+    VIBRATION_PIN,
+    INPUT
+  );
+
+  // ---------------------------------------------------
+  // BUTTON
+  // ---------------------------------------------------
+
+  pinMode(
+    RESET_BUTTON,
+    INPUT_PULLUP
+  );
+
+  // ---------------------------------------------------
+  // PHONE TRIGGER
+  // ---------------------------------------------------
+
+  pinMode(
+    PHONE_TRIGGER,
+    OUTPUT
+  );
+
+  digitalWrite(
+    PHONE_TRIGGER,
+    LOW
+  );
+
+  // ---------------------------------------------------
+  // LEFT ULTRASONIC
+  // ---------------------------------------------------
+
+  pinMode(
+    LEFT_TRIG,
+    OUTPUT
+  );
+
+  pinMode(
+    LEFT_ECHO,
+    INPUT
+  );
+
+  // ---------------------------------------------------
+  // RIGHT ULTRASONIC
+  // ---------------------------------------------------
+
+  pinMode(
+    RIGHT_TRIG,
+    OUTPUT
+  );
+
+  pinMode(
+    RIGHT_ECHO,
+    INPUT
+  );
+
+  digitalWrite(
+    LEFT_TRIG,
+    LOW
+  );
+
+  digitalWrite(
+    RIGHT_TRIG,
+    LOW
+  );
+
+  // ---------------------------------------------------
+  // LCD
+  // ---------------------------------------------------
+
+  lcd.init();
+  lcd.backlight();
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("ACCIDENT");
+
+  lcd.setCursor(0, 1);
+  lcd.print("DETECTION");
+
+  delay(2000);
+
+  // ---------------------------------------------------
+  // READY
+  // ---------------------------------------------------
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("SYSTEM READY");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Monitoring...");
+
+  delay(1500);
+
+  // ---------------------------------------------------
+  // SERIAL INFORMATION
+  // ---------------------------------------------------
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("SMART ACCIDENT SYSTEM");
+  Serial.println("ARDUINO UNO READY");
+  Serial.println("==============================");
+
+  Serial.println("Vibration : D2");
+  Serial.println("Button    : D3");
+  Serial.println("Left TRIG : D4");
+  Serial.println("Left ECHO : D5");
+  Serial.println("Right TRIG: D6");
+  Serial.println("Right ECHO: D7");
+  Serial.println("Phone     : D8");
+  Serial.println("ESP32 TX  : D11");
+
+  Serial.println();
+  Serial.println("System monitoring...");
+}
+
+// =====================================================
+// MAIN LOOP
+// =====================================================
+
+void loop() {
+
+  // ===================================================
+  // COUNTDOWN MODE
+  // ===================================================
+
+  if (countdownActive) {
+
+    handleCountdown();
+
+    // IMPORTANT:
+    // No ultrasonic measurement here.
+
+    return;
+  }
+
+  // ===================================================
+  // ACCIDENT ALREADY TRIGGERED
+  // ===================================================
+
+  if (accidentTriggered) {
+
+    return;
+  }
+
+  // ===================================================
+  // ULTRASONIC
+  // ===================================================
+
+  updateUltrasonic();
+
+  // ===================================================
+  // VIBRATION
+  // ===================================================
+
+  checkVibration();
+
+  delay(5);
+}
+
+// =====================================================
+// CHECK VIBRATION
+// =====================================================
+
+void checkVibration() {
+
+  unsigned long now = millis();
+
+  if (
+    now - lastVibrationSample <
+    VIBRATION_SAMPLE_INTERVAL
+  ) {
+
+    return;
+  }
+
+  lastVibrationSample = now;
+
+  if (
+    digitalRead(VIBRATION_PIN) == HIGH
+  ) {
+
+    vibrationCount++;
+
+    Serial.print("Vibration detected: ");
+    Serial.println(vibrationCount);
+
+    if (
+      vibrationCount >=
+      VIBRATION_CONFIRM_COUNT
+    ) {
+
+      vibrationCount = 0;
+
+      startCountdown();
+    }
+
+  } else {
+
+    vibrationCount = 0;
+  }
+}
+
+// =====================================================
+// START COUNTDOWN
+// =====================================================
+
+void startCountdown() {
+
+  // Stop ultrasonic monitoring immediately
+  countdownActive = true;
+
+  countdownStart = millis();
+
+  lastDisplayedSecond = -1;
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("POSSIBLE ACCIDENT DETECTED");
+  Serial.println("==============================");
+
+  Serial.println(
+    "Ultrasonic measurement STOPPED."
+  );
+
+  // ---------------------------------------------------
+  // WARNING
+  // ---------------------------------------------------
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("!!! WARNING !!!");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Possible Crash");
+
+  delay(800);
+
+  // ---------------------------------------------------
+  // COUNTDOWN
+  // ---------------------------------------------------
+
+  updateCountdownDisplay(10);
+
+  Serial.println(
+    "10 second cancellation started."
+  );
+}
+
+// =====================================================
+// HANDLE COUNTDOWN
+// =====================================================
+
+void handleCountdown() {
+
+  unsigned long elapsed =
+    millis() - countdownStart;
+
+  // ===================================================
+  // CANCEL BUTTON
+  // ===================================================
+
+  if (
+    digitalRead(RESET_BUTTON) == LOW
+  ) {
+
+    delay(30);
+
+    if (
+      digitalRead(RESET_BUTTON) == LOW
+    ) {
+
+      cancelAccident();
+
+      // Wait for release
+      while (
+        digitalRead(RESET_BUTTON) == LOW
+      ) {
+
+        delay(10);
+      }
+
+      return;
+    }
+  }
+
+  // ===================================================
+  // COUNTDOWN
+  // ===================================================
+
+  if (
+    elapsed < COUNTDOWN_TIME
+  ) {
+
+    int remaining =
+      10 - (elapsed / 1000);
+
+    if (
+      remaining !=
+      lastDisplayedSecond
+    ) {
+
+      lastDisplayedSecond =
+        remaining;
+
+      updateCountdownDisplay(
+        remaining
+      );
+
+      Serial.print("Countdown: ");
+      Serial.println(remaining);
+    }
+
+    return;
+  }
+
+  // ===================================================
+  // COUNTDOWN FINISHED
+  // ===================================================
+
+  countdownActive = false;
+
+  triggerAccident();
+}
+
+// =====================================================
+// COUNTDOWN LCD
+// =====================================================
+
+void updateCountdownDisplay(
+  int seconds
+) {
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("ACCIDENT ALERT");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Cancel:");
+
+  lcd.setCursor(8, 1);
+
+  if (seconds < 10) {
+    lcd.print(" ");
+  }
+
+  lcd.print(seconds);
+  lcd.print(" sec");
+}
+
+// =====================================================
+// CANCEL ACCIDENT
+// =====================================================
+
+void cancelAccident() {
+
+  countdownActive = false;
+
+  accidentTriggered = false;
+
+  vibrationCount = 0;
+
+  Serial.println();
+  Serial.println(
+    "ACCIDENT CANCELLED"
+  );
+
+  // Tell ESP32 to clear its state
+  espSerial.println("CLEAR");
+
+  Serial.println(
+    "CLEAR sent to ESP32."
+  );
+
+  // ---------------------------------------------------
+  // LCD
+  // ---------------------------------------------------
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("ALERT CANCELLED");
+
+  lcd.setCursor(0, 1);
+  lcd.print("SYSTEM SAFE");
+
+  delay(2000);
+
+  // Force a fresh ultrasonic measurement
+  lastUltrasonicMeasurement = 0;
+
+  updateUltrasonic();
+
+  Serial.println(
+    "Ultrasonic monitoring resumed."
+  );
+}
+
+// =====================================================
+// ACCIDENT CONFIRMED
+// =====================================================
+
+void triggerAccident() {
+
+  accidentTriggered = true;
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("!!! ACCIDENT CONFIRMED !!!");
+  Serial.println("==============================");
+
+  // ---------------------------------------------------
+  // LCD
+  // ---------------------------------------------------
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("ACCIDENT");
+
+  lcd.setCursor(0, 1);
+  lcd.print("CONFIRMED!");
+
+  // ---------------------------------------------------
+  // ESP32
+  // ---------------------------------------------------
+
+  Serial.println(
+    "Sending ACCIDENT to ESP32..."
+  );
+
+  espSerial.println(
+    "ACCIDENT"
+  );
+
+  Serial.println(
+    "ACCIDENT signal sent."
+  );
+
+  // ---------------------------------------------------
+  // PHONE
+  // ---------------------------------------------------
+
+  Serial.println(
+    "Triggering emergency phone..."
+  );
+
+  digitalWrite(
+    PHONE_TRIGGER,
+    HIGH
+  );
+
+  delay(
+    PHONE_TRIGGER_TIME
+  );
+
+  digitalWrite(
+    PHONE_TRIGGER,
+    LOW
+  );
+
+  Serial.println(
+    "Phone trigger completed."
+  );
+
+  // ---------------------------------------------------
+  // LCD
+  // ---------------------------------------------------
+
+  delay(2000);
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("ALERT SENT");
+
+  lcd.setCursor(0, 1);
+  lcd.print("CHECK PHONE");
+
+  delay(3000);
+
+  // ---------------------------------------------------
+  // RETURN TO MONITORING
+  // ---------------------------------------------------
+
+  accidentTriggered = false;
+
+  lastUltrasonicMeasurement = 0;
+
+  updateUltrasonic();
+
+  Serial.println(
+    "Ultrasonic monitoring resumed."
+  );
+}
+
+// =====================================================
+// ULTRASONIC UPDATE
+// =====================================================
+
+void updateUltrasonic() {
+
+  // Do not measure during accident countdown
+  if (countdownActive) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  // Only measure every 1.5 seconds
+  if (
+    now - lastUltrasonicMeasurement <
+    ULTRASONIC_INTERVAL
+  ) {
+
+    return;
+  }
+
+  lastUltrasonicMeasurement = now;
+
+  Serial.println();
+  Serial.println(
+    "Measuring ultrasonic sensors..."
+  );
+
+  // ---------------------------------------------------
+  // LEFT
+  // ---------------------------------------------------
+
+  leftDistance =
+    getDistance(
+      LEFT_TRIG,
+      LEFT_ECHO
+    );
+
+  // Small gap between sensors
+  delay(30);
+
+  // ---------------------------------------------------
+  // RIGHT
+  // ---------------------------------------------------
+
+  rightDistance =
+    getDistance(
+      RIGHT_TRIG,
+      RIGHT_ECHO
+    );
+
+  // ---------------------------------------------------
+  // DETECTION
+  // ---------------------------------------------------
+
+  leftObject =
+    (
+      leftDistance <=
+      OBJECT_DISTANCE_CM
+    );
+
+  rightObject =
+    (
+      rightDistance <=
+      OBJECT_DISTANCE_CM
+    );
+
+  // ---------------------------------------------------
+  // SERIAL
+  // ---------------------------------------------------
+
+  Serial.print("LEFT: ");
+
+  if (leftObject) {
+    Serial.print("Object");
+  } else {
+    Serial.print("No Object");
+  }
+
+  Serial.print(" (");
+
+  Serial.print(leftDistance);
+
+  Serial.print(" cm)");
+
+  Serial.print(" | RIGHT: ");
+
+  if (rightObject) {
+    Serial.print("Object");
+  } else {
+    Serial.print("No Object");
+  }
+
+  Serial.print(" (");
+
+  Serial.print(rightDistance);
+
+  Serial.println(" cm)");
+
+  // ---------------------------------------------------
+  // LCD
+  // ---------------------------------------------------
+
+  displayUltrasonicStatus();
+}
+
+// =====================================================
+// GET ULTRASONIC DISTANCE
+// =====================================================
+
+long getDistance(
+  byte trigPin,
+  byte echoPin
+) {
+
+  // Trigger LOW
+  digitalWrite(
+    trigPin,
+    LOW
+  );
+
+  delayMicroseconds(2);
+
+  // Trigger HIGH
+  digitalWrite(
+    trigPin,
+    HIGH
+  );
+
+  delayMicroseconds(10);
+
+  digitalWrite(
+    trigPin,
+    LOW
+  );
+
+  // Wait for echo
+  unsigned long duration =
+    pulseIn(
+      echoPin,
+      HIGH,
+      25000UL
+    );
+
+  // No echo
+  if (duration == 0) {
+
+    return 999;
+  }
+
+  long distance =
+    duration / 58;
+
+  return distance;
+}
+
+// =====================================================
+// LCD ULTRASONIC DISPLAY
+// =====================================================
+
+void displayUltrasonicStatus() {
+
+  // Do not overwrite countdown
+  if (countdownActive) {
+    return;
+  }
+
+  lcd.clear();
+
+  // ---------------------------------------------------
+  // LINE 1
+  // ---------------------------------------------------
+
+  lcd.setCursor(0, 0);
+  lcd.print("L:");
+
+  if (leftObject) {
+
+    lcd.print("Object");
+
+  } else {
+
+    lcd.print("Clear ");
+  }
+
+  // ---------------------------------------------------
+  // LINE 2
+  // ---------------------------------------------------
+
+  lcd.setCursor(0, 1);
+  lcd.print("R:");
+
+  if (rightObject) {
+
+    lcd.print("Object");
+
+  } else {
+
+    lcd.print("Clear ");
+  }
+}
